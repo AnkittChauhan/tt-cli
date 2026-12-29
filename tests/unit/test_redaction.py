@@ -512,6 +512,18 @@ def test_a_value_learned_once_is_gone_everywhere():
     assert hexed not in redactor.final(first) and hexed not in redactor.final(second)
 
 
+def test_log_line_keeps_bracketed_prose_and_hides_unprocessable_json(monkeypatch):
+    redactor = Redactor.from_env({"JWT_SECRET": FAKE_HEX})
+    assert redactor.log_line(f"[worker] received {FAKE_HEX}") == "[worker] received <redacted>"
+
+    # The depth at which the decoder stops varies across Python versions.
+    def too_deep(line):
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    assert redactor.log_line('{"event":"error"}') == REDACTED
+
+
 def test_known_values_in_every_encoding():
     secret = "p" "@ss w0rd/+=" "&x"
     texts = [

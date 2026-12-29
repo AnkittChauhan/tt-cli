@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from tenstorrent.backends.serving import boot
 from tenstorrent.backends.serving.preparation import ModelManagerPreparation, RunPyPreparation
 from tenstorrent.errors import ExitCode, TTError
 from tenstorrent.output import OutputManager
+from tenstorrent.redaction import Redactor
 from tenstorrent.backends.serving.progress import Checklist, PhaseTracker, phases_for
 from tenstorrent.tools.runner import Runner
 
@@ -96,7 +98,7 @@ def harness(tmp_path):
 
     def run(*, container_body=None, rc=0, probe_answers=(False, False, True), linger=0.0,
             logs_linger=0.0, prepare=None, output=None, monkeypatch=None,
-            capture=None):
+            capture=None, env=None, hf_token=None):
         if container_body is not None:
             body.write_text(container_body)
         # A real endpoint answers after the boot, never before it; a probe that
@@ -136,7 +138,8 @@ def harness(tmp_path):
             argv=[sys.executable, str(script), str(rc), str(linger)],
             # As the real callers do: a piped Python block-buffers its stdout,
             # and nothing arrives until it exits.
-            env={"PATH": "/usr/bin:/bin", "PYTHONUNBUFFERED": "1"},
+            env={"PATH": "/usr/bin:/bin", "PYTHONUNBUFFERED": "1", **(env or {})},
+            hf_token=hf_token,
             cwd=str(tmp_path),
             tool="tt-inference-server",
             model_name="Test-Model",
@@ -180,6 +183,89 @@ def test_watched_serve_redacts_tokens_teed_into_log(harness, tmp_path, monkeypat
     assert secret not in teed
     assert "<redacted>" in teed
 
+
+def _captured_output(*, verbose):
+    output = OutputManager(verbose=verbose, no_color=True)
+    output.status_console = Console(file=io.StringIO(), no_color=True, highlight=False, width=240)
+    return output
+
+
+def test_verbose_serve_scrubs_both_file_and_screen(harness, monkeypatch):
+    hf = "hf_" + secrets.token_hex(16)
+    stored, jwt = secrets.token_hex(32), secrets.token_hex(32)
+    output = _captured_output(verbose=True)
+    result = harness(
+        monkeypatch=monkeypatch, output=output, logs_linger=5.0,
+        env={"JWT_SECRET": jwt}, hf_token=stored,
+        container_body=CONTAINER_LOG + f"received {hf} {stored} {jwt}\n",
+    )
+    assert result.ready
+    for text in (result.raw_log.read_text(), output.status_console.file.getvalue()):
+        assert "received <redacted> <redacted> <redacted>" in text
+        assert all(value not in text for value in (hf, stored, jwt))
+
+
+@pytest.mark.parametrize("thin", [False, True], ids=["container", "thin-bundle"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_watched_serve_scrubs_steps_and_diagnosis(harness, detached_serve, monkeypatch, thin, verbose):
+    jwt, key = secrets.token_hex(32), secrets.token_hex(32)
+    step = json.dumps({
+        "event": "step", "key": "sign-in", "state": "done",
+        "label": f"signed in {jwt}", "detail": f"using {jwt}",
+    })
+    error = json.dumps({
+        "event": "error", "cause": f"rejected {key}", "detail": f"failed near {jwt}",
+        "evidence": {"api_key": key}, "actions": [f"check {key}"],
+    }).replace("api_key", r"api_\u006bey")
+    script = detached_serve.script if thin else harness.script
+    script.write_text(f"print({step!r})\nprint({error!r})\nraise SystemExit(1)\n")
+    output = _captured_output(verbose=verbose)
+    env = {"JWT_SECRET": jwt}
+    with pytest.raises(TTError) as caught:
+        if thin:
+            detached_serve.run(output=output, env=env)
+        else:
+            prepare = ModelManagerPreparation("ns/bundle")
+            harness(monkeypatch=monkeypatch, prepare=prepare, output=output, env=env)
+
+    err = caught.value
+    screen = output.status_console.file.getvalue()
+    assert "signed in <redacted>" in screen
+    assert "using <redacted>" in screen
+    assert ('"event"' in screen) == verbose
+    assert "rejected <redacted>" in err.what
+    assert err.why == "failed near <redacted>"
+    assert err.next_step == "check <redacted>"
+    assert jwt not in screen and key not in screen
+    if not thin:
+        # The tracker still receives the original data. Only the output is scrubbed.
+        assert prepare.diagnosis["evidence"]["api_key"] == key
+        saved = Path(err.details["log_path"]).read_text()
+        assert jwt not in saved and key not in saved
+        assert "<redacted>" in saved
+
+
+def test_thin_bundle_redacts_plain_failure_output(detached_serve):
+    token = "hf_" + secrets.token_hex(16)
+    detached_serve.script.write_text(f"print('RuntimeError: {token}')\nraise SystemExit(1)\n")
+    output = _captured_output(verbose=True)
+    with pytest.raises(TTError) as caught:
+        detached_serve.run(output=output)
+    assert caught.value.why == "RuntimeError: <redacted>"
+    assert token not in output.status_console.file.getvalue()
+    assert (detached_serve.raw_log.stat().st_mode & 0o777) == 0o600
+
+
+def test_boot_error_redacts_before_shortening_evidence(tmp_path):
+    token = secrets.token_hex(32)
+    line = "E" * 292 + " " + token
+    err = boot._boot_error(
+        "test", SimpleNamespace(evidence=lambda: [line]), raw_log=tmp_path / "serve.log",
+        exited=True, deadline_s=60, redactor=Redactor(known=[token]),
+    )
+    assert err.why.startswith("E" * 292)
+    assert token[:7] not in err.why
+    assert len(err.why) <= 300
 
 
 def test_a_run_py_that_names_no_container_degrades_instead_of_waiting(
@@ -852,13 +938,13 @@ def detached_serve(tmp_path, monkeypatch):
     monkeypatch.setattr(boot, "_healthy", lambda url: True)
     monkeypatch.setattr(boot.discovery, "probe", probe)
 
-    def run(*, rc=0, port=None, fetch_line=None, weights=None, output=None):
+    def run(*, rc=0, port=None, fetch_line=None, weights=None, output=None, env=None):
         return boot.watch_detached_serve(
             runner=Runner(popen=popen),
             output=output or OutputManager(),
             prepare=ModelManagerPreparation("acme/thin"),
             argv=[sys.executable, str(script), str(body), str(rc), *([fetch_line] if fetch_line else [])],
-            env={"PATH": "/usr/bin:/bin", "PYTHONUNBUFFERED": "1"},
+            env={"PATH": "/usr/bin:/bin", "PYTHONUNBUFFERED": "1", **(env or {})},
             tool="tt-model",
             model_name="acme/thin",
             engines=["vLLM"],
@@ -869,7 +955,7 @@ def detached_serve(tmp_path, monkeypatch):
             sleep=lambda s: time.sleep(0.01),
         )
 
-    yield SimpleNamespace(run=run, started=started, raw_log=raw_log)
+    yield SimpleNamespace(run=run, started=started, raw_log=raw_log, script=script)
     for proc in started:
         proc.kill()
         proc.wait()

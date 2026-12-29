@@ -13,8 +13,8 @@ own log and classifies it with one tracker. Both paths therefore render from
 the same code over the same bytes, which is what makes them identical rather
 than merely similar. See `docs/serve-progress-contract.md`.
 
-Every raw line, from both halves, is teed to one file under tt's own logs
-directory.
+For container serves, tt tees redacted lines to a log and the verbose display.
+Bare-metal servers write their own log. The watcher redacts what it displays.
 """
 
 from __future__ import annotations
@@ -39,14 +39,14 @@ from typing import Callable, Sequence
 from ...errors import ExitCode, TTError
 from ...launchers import discovery
 from ...output import OutputManager
-from ...redaction import Redactor
+from ...redaction import REDACTED, Redactor
 from ...tools.runlog import open_secure_file
 from ...tools.runner import LineSplitter, Runner
 from ...ui.cards import interrupted_panel, ready_panel
 from ...ui.format import fmt_bytes, fmt_duration
 from . import readiness
 from .preparation import Preparation
-from .progress import Checklist, PhaseTracker, WeightsProgress, phases_for
+from .progress import Checklist, Event, PhaseTracker, WeightsProgress, phases_for
 
 #: A cold boot JIT-compiles kernels and can genuinely take the best part of an
 #: hour on a large model; the wait is bounded so a hung device still ends.
@@ -269,6 +269,7 @@ def watch_detached_serve(
     deadline = started + ready_timeout_s()
     base_url = f"http://127.0.0.1:{port}/v1"
     engine = PhaseTracker(phases_for(engines))
+    redactor = Redactor.from_env(env)
     proc = start_detached(runner, argv, env=env, raw_log=raw_log, tool=tool)
     lines = LineSplitter()
     serving = fatal = False
@@ -287,7 +288,7 @@ def watch_detached_serve(
             nonlocal serving, fatal, weighed
             chunk = log.read(_CHUNK * _MAX_CHUNKS_PER_PASS)
             for line in lines.feed(chunk):
-                output.raw(line)
+                output.raw(redactor.log_line(line))
                 prepared = prepare.feed(line)
                 was_fetching = fetching()
                 booted = engine.feed(line)
@@ -300,8 +301,8 @@ def watch_detached_serve(
                     ]
                 if not serving and (booted or _SERVER_START_RE.match(line)):
                     serving = True
-                    _apply(view, prepare.finish())
-                _apply(view, booted if serving else prepared)
+                    _apply(view, prepare.finish(), redactor=redactor)
+                _apply(view, booted if serving else prepared, redactor=redactor)
                 fatal = fatal or bool(_FATAL_RE.search(line))
             return bool(chunk)
 
@@ -316,6 +317,7 @@ def watch_detached_serve(
                 deadline_s=int(deadline - started),
                 verbose=output.verbose,
                 diagnosis=getattr(prepare, "diagnosis", None),
+                redactor=redactor,
             )
 
         while True:
@@ -335,7 +337,8 @@ def watch_detached_serve(
             if now >= next_probe:
                 next_probe = now + _PROBE_INTERVAL_S
                 if discovery.probe(base_url, timeout_s=_PROBE_TIMEOUT_S) and _healthy(base_url):
-                    _apply(view, engine.finish() if serving else prepare.finish())
+                    events = engine.finish() if serving else prepare.finish()
+                    _apply(view, events, redactor=redactor)
                     view.instant(READY_ROW)
                     return BootResult(True, base_url, None, raw_log, now - started)
             if now >= deadline:
@@ -370,15 +373,18 @@ def watch_serve(
     # Built at the handover, not here: a backend may only work out which stack
     # it is launching while it prepares (a bundle's manifest arrives with it).
     trackers: dict[str, PhaseTracker] = {}
-    redactor = Redactor(known=[hf_token] if hf_token else ())
+    redactor = Redactor.from_env(env)
+    if hf_token:
+        redactor.learn(hf_token)
 
     with open_secure_file(raw_log, "w", buffering=1) as sink, Checklist(output) as view:
         def keep(line: str) -> None:
             """Every line, from both halves: to the tee'd file always, and to
             the screen under --verbose, where the checklist prints plainly and
             the two interleave in the order things happened."""
-            sink.write(redactor.text(line) + "\n")
-            output.raw(line)
+            clean = redactor.log_line(line)
+            sink.write(clean + "\n")
+            output.raw(clean)
 
         view.plan([*prepare.planned, *_boot_steps(engines)])
         view.begin(prepare.label, placeholder=True)
@@ -387,11 +393,13 @@ def watch_serve(
             view, prepare, trackers, engines, keep,
             proc=proc, port=port, runner=runner, runtime=runtime, deadline=deadline,
             weights=WeightsProgress(weights_cache, token=hf_token) if weights_cache else None,
+            redactor=redactor,
         )
         base_url = endpoint_for(prepare, port)
         container = trackers.get("container")
         if outcome == "ready":
-            _apply(view, container.finish() if container else prepare.finish())
+            events = container.finish() if container else prepare.finish()
+            _apply(view, events, redactor=redactor)
             # The one row the endpoint proves rather than a log: /v1/models
             # answered, which is what makes `tt launch` work straight after.
             view.instant(READY_ROW)
@@ -415,6 +423,7 @@ def watch_serve(
                 deadline_s=int(deadline - started),
                 verbose=output.verbose,
                 diagnosis=getattr(prepare, "diagnosis", None),
+                redactor=redactor,
             )
 
     check, members = _ready_detail(runner, runtime, str(prepare.container))
@@ -443,6 +452,7 @@ def _watch(
     runner: Runner,
     runtime: str,
     deadline: float,
+    redactor: Redactor,
     weights: WeightsProgress | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
@@ -472,7 +482,7 @@ def _watch(
             keep(line)
             events = prepare.feed(line)
             if state["logs"] is None:
-                _apply(view, events)
+                _apply(view, events, redactor=redactor)
 
     def follow_container() -> None:
         """Hand the checklist over to the container's own log, once there is one.
@@ -501,7 +511,7 @@ def _watch(
             prepare.endpoint_port = min(
                 _inspect_ports(runner, runtime, str(prepare.container))[1], default=None
             )
-        _apply(view, prepare.finish())
+        _apply(view, prepare.finish(), redactor=redactor)
         trackers["container"] = PhaseTracker(phases_for(prepare.engines() or engines))
         view.plan(_boot_steps(prepare.engines() or engines))
         view.begin("waiting for the model server", placeholder=True)
@@ -535,7 +545,7 @@ def _watch(
                 return
             for line in tail.feed(chunk):
                 keep(line)
-                _apply(view, trackers["container"].feed(line))
+                _apply(view, trackers["container"].feed(line), redactor=redactor)
                 if _FATAL_RE.search(line):
                     state["fatal"] = True
                 fetching = _CONTAINER_FETCH_RE.search(line)
@@ -631,7 +641,7 @@ def _watch(
         for line in tail.flush():
             keep(line)
             if container is not None:
-                _apply(view, container.feed(line))
+                _apply(view, container.feed(line), redactor=redactor)
         return outcome
 
     drained = False
@@ -858,16 +868,22 @@ def _show_weights(view: Checklist, weights: WeightsProgress) -> int:
     return done
 
 
-def _apply(view: Checklist, events) -> None:
-    for event in events:
+def _apply(view: Checklist, events: Sequence[Event], *, redactor: Redactor | None = None) -> None:
+    """Learn from the whole batch before displaying a label that may echo a later detail."""
+    redactor = redactor or Redactor()
+    rows = [
+        (event, redactor.text(event.label), redactor.text(event.detail) if event.detail else None)
+        for event in events
+    ]
+    for event, label, detail in rows:
         if event.kind == "start":
-            view.begin(event.label)
+            view.begin(redactor.final(label))
         elif event.kind == "done":
-            view.done(event.label, event.detail)
+            view.done(redactor.final(label), redactor.final(detail) if detail else None)
         elif event.kind == "progress":
             view.progress(event.done, event.total, is_bytes=event.is_bytes)
-        elif event.kind == "detail" and event.detail:
-            view.detail(event.detail)
+        elif event.kind == "detail" and detail:
+            view.detail(redactor.final(detail))
 
 
 # -- failure ---------------------------------------------------------------------------
@@ -899,6 +915,7 @@ def _boot_error(
     cause: TTError | None = None,
     verbose: bool = False,
     diagnosis: dict | None = None,
+    redactor: Redactor | None = None,
 ) -> TTError:
     """Say why the serve did not reach ready, quoting the line that explains it.
 
@@ -910,13 +927,20 @@ def _boot_error(
     joined = "\n".join(evidence)
     # No "see the log" in next_step: the error panel prints details["log_path"]
     # under every error, and saying it twice reads as noise.
+    redactor = redactor or Redactor()
     if diagnosis:
-        # The backend worked out why itself; it knows things we do not.
+        # Learn from the complete record, even when detail hides the evidence.
+        try:
+            clean = redactor.obj(diagnosis)
+        except RecursionError:
+            clean = {"cause": REDACTED}
+        reason = _text(clean.get("cause")) or "the boot failed"
+        why = _text(clean.get("detail")) or _text(clean.get("evidence"))
+        actions = "  ".join(str(a) for a in clean.get("actions") or ())
         return TTError(
-            f"{model_name} could not start: "
-            f"{_text(diagnosis.get('cause')) or 'the boot failed'}.",
-            why=_text(diagnosis.get("detail")) or _text(diagnosis.get("evidence")) or None,
-            next_step="  ".join(str(a) for a in diagnosis.get("actions") or ()) or None,
+            f"{model_name} could not start: {redactor.final(reason)}.",
+            why=redactor.final(why) or None,
+            next_step=redactor.final(actions) or None,
             exit_code=ExitCode.TOOL_FAILED,
             details={"log_path": str(raw_log)},
         )
@@ -960,11 +984,11 @@ def _boot_error(
             details={"log_path": str(raw_log)},
         )
     if exited:
+        # Scrub the full line before shortening it, so the cut cannot hide a token's shape.
+        last = _last_meaningful(evidence) or (cause.what if cause else None)
         return TTError(
             f"{model_name} stopped before the server was ready.",
-            # The log first: `cause` only ever says "exited with status 1", while
-            # the line the tool printed on its way out names the actual reason.
-            why=_last_meaningful(evidence) or (cause.what if cause else None),
+            why=redactor.log_line(last)[:300] if last else None,
             next_step="The saved output has the full traceback."
             if verbose
             else "Re-run with `tt --verbose serve` to watch the server's own output "
@@ -991,7 +1015,7 @@ def _last_meaningful(evidence: Sequence[str]) -> str | None:
     """The last line that reads like a cause, skipping traceback scaffolding."""
     for line in reversed([ln.strip() for ln in evidence if ln.strip()]):
         if not line.startswith(_NOISE_PREFIXES) and "Traceback" not in line:
-            return line[:300]
+            return line
     return None
 
 

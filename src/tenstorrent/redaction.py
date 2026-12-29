@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2025-2026 Tenstorrent USA, Inc.
 
-"""Secret redaction for text tt hands to someone else (the `tt report bundle` archive).
+"""Secret redaction for CLI output, logs and report bundles.
 
 Three layers, because no single one is enough:
 
@@ -32,7 +32,7 @@ import math
 import os
 import re
 from collections import Counter
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import quote, quote_plus
 
 REDACTED = "<redacted>"
@@ -180,7 +180,7 @@ _PROSE = frozenset(
     "and or to for from in of on at by the a an found invalid expired empty provided "
     "env environment variable var value values given loaded using used will would "
     "can cannot could did does doesn't if when with without as be been being needs "
-    "need also only already now then nor".split()
+    "need also only already now then nor validation".split()
 )
 # <password>…</password>, <ApiKey attr="x">…</ApiKey>
 _XML = re.compile(r"<(?P<name>[A-Za-z_][\w.:-]*)(?:[ \t][^<>]*)?>(?P<v>[^<\r\n]+)</(?P=name)>")
@@ -723,12 +723,17 @@ _ENV_ITEM = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)=")
 
 class Redactor:
     """Rules, structure and known values. Every value it redacts is remembered, so
-    `final` can take it out of every other text as well: use one per bundle."""
+    `final` can take it out of every other text as well. Use one per run or bundle."""
 
     def __init__(self, known: Iterable[str] = ()) -> None:
         self.known: set[str] = set()
         for value in known:
             self.learn(value)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> Redactor:
+        """Recognize credentials even when a child echoes just the value."""
+        return cls(value for name, value in env.items() if is_secret_name(name))
 
     def learn(self, value: object) -> None:
         for line in str(value).splitlines():
@@ -764,6 +769,18 @@ class Redactor:
             pos = end
         out.append(text[pos:])
         return "".join(out)
+
+    def log_line(self, line: str) -> str:
+        """Scrub a streamed line, decoding JSON before matching escaped names and values."""
+        if line.lstrip().startswith(("{", "[")) and line.rstrip().endswith(("}", "]")):
+            try:
+                clean = self.obj(json.loads(line))
+                return self.final(json.dumps(clean, ensure_ascii=False, separators=(",", ":")))
+            except json.JSONDecodeError:
+                pass  # Bracketed log messages can also be plain text.
+            except (ValueError, RecursionError):
+                return REDACTED
+        return self.final(self.text(line))
 
     def obj(self, value: Any) -> Any:
         """A JSON-shaped document, field by field: the value under a credential-named
