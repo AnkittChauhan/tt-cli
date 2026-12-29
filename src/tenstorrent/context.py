@@ -93,7 +93,11 @@ class AppContext:
         offline: bool = False,
         no_pager: bool = False,
     ) -> "AppContext":
+        from .tools.runlog import harden_logs_dir
+
         paths = get_paths()
+        # Repair legacy permissions once, including commands that never start a runner.
+        harden_logs_dir(paths.logs_dir)
         output = OutputManager(
             json_mode=json_mode,
             quiet=quiet,

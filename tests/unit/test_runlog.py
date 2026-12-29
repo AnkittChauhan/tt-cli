@@ -6,12 +6,20 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
 
 from tenstorrent.redaction import Redactor
-from tenstorrent.tools.runlog import DIR_MODE, FILE_MODE, RunLog, open_run_log, open_secure_file
+from tenstorrent.tools.runlog import (
+    DIR_MODE,
+    FILE_MODE,
+    RunLog,
+    harden_logs_dir,
+    open_run_log,
+    open_secure_file,
+)
 
 
 def test_open_secure_file_sets_0700_dir_and_0600_file(tmp_path: Path):
@@ -136,3 +144,125 @@ def test_a_run_log_is_still_opened_when_every_name_of_the_second_is_taken(
     assert str(os.getpid()) in held[-1].path.name
     for log in held:
         log.close()
+
+
+def test_read_only_command_hardens_old_logs_without_creating_any(runner, isolated_dirs):
+    from tenstorrent.cli import app
+
+    logs = isolated_dirs / "data" / "logs"
+    assert runner.invoke(app, ["config", "get", "output.pager"]).exit_code == 0
+    assert not logs.exists()
+
+    logs.mkdir(parents=True)
+    logs.chmod(0o775)
+    old = logs / "old.log"
+    old.write_text("original")
+    old.chmod(0o664)
+
+    result = runner.invoke(app, ["config", "list"])
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(logs.stat().st_mode) == DIR_MODE
+    assert stat.S_IMODE(old.stat().st_mode) == FILE_MODE
+    assert old.read_text() == "original"
+    assert list(logs.iterdir()) == [old]
+
+
+def test_harden_logs_dir_only_opens_regular_logs_needing_repair(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    logs.mkdir(mode=DIR_MODE)
+    old = logs / "old.log"
+    old.touch()
+    old.chmod(0o644)
+    clean = logs / "clean.log"
+    clean.touch()
+    clean.chmod(FILE_MODE)
+    notes = logs / "notes.txt"
+    notes.touch()
+    notes.chmod(0o644)
+    outside = tmp_path / "outside"
+    outside.touch()
+    outside.chmod(0o644)
+    (logs / "link.log").symlink_to(outside)
+    (logs / "nested.log").mkdir()
+    os.mkfifo(logs / "pipe.log")
+
+    # Even a nonblocking open of a FIFO can wake a waiting writer.
+    opened = []
+    real_open = os.open
+
+    def record_open(path, *args, **kwargs):
+        opened.append(Path(path).name)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", record_open)
+    harden_logs_dir(logs)
+    assert "pipe.log" not in opened
+    assert "clean.log" not in opened
+    assert stat.S_IMODE(old.stat().st_mode) == FILE_MODE
+    assert stat.S_IMODE(notes.stat().st_mode) == 0o644
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+
+
+@pytest.mark.parametrize("mode", ["w", "wb", "x", "a+"])
+def test_open_secure_file_refuses_symlink_and_preserves_target(tmp_path, mode):
+    target = tmp_path / "outside"
+    target.write_text("untouched")
+    target.chmod(0o644)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    link = logs / "serve.log"
+    link.symlink_to(target)
+
+    with pytest.raises(OSError):
+        open_secure_file(link, mode)
+
+    assert target.read_text() == "untouched"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_run_log_claims_a_new_name_when_the_first_is_a_symlink(tmp_path, monkeypatch):
+    monkeypatch.setattr("tenstorrent.tools.runlog.time.strftime", lambda fmt: "20261225-120000")
+    target = tmp_path / "outside"
+    target.write_text("untouched")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "20261225-120000-serve.log").symlink_to(target)
+
+    log = open_run_log(logs, "serve", ["tt", "serve"])
+    assert log is not None
+    with log:
+        assert log.path.name == "20261225-120000-serve-2.log"
+    assert target.read_text() == "untouched"
+
+
+def test_symlinked_logs_directory_keeps_its_own_permissions(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    real.chmod(0o755)
+    logs = tmp_path / "logs"
+    logs.symlink_to(real, target_is_directory=True)
+    existing = real / "old.log"
+    existing.touch()
+    existing.chmod(0o644)
+    harden_logs_dir(logs)
+
+    with open_secure_file(logs / "serve.log", "wb") as handle:
+        handle.write(b"ready")
+    assert stat.S_IMODE(real.stat().st_mode) == 0o755
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o644
+    assert stat.S_IMODE((real / "serve.log").stat().st_mode) == FILE_MODE
+    (real / "link.log").symlink_to(existing)
+    with pytest.raises(OSError):
+        open_secure_file(logs / "link.log")
+
+
+def test_open_secure_file_preserves_append_and_exclusive_modes(tmp_path):
+    path = tmp_path / "logs" / "run.log"
+    with open_secure_file(path, "x") as handle:
+        handle.write("first")
+    with pytest.raises(FileExistsError):
+        open_secure_file(path, "x+")
+    with open_secure_file(path, "a+") as handle:
+        handle.write(" second")
+        handle.seek(0)
+        assert handle.read() == "first second"

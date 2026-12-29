@@ -14,12 +14,15 @@ better than making the user reproduce the failure to find out what ran.
 
 from __future__ import annotations
 
+import errno
 import os
 import shlex
+import stat
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 # Keep the log directory bounded: a long-lived install box would otherwise
 # accumulate one file per streamed command forever.
@@ -36,6 +39,55 @@ def _slug(text: str) -> str:
     return "".join(safe).strip("-") or "run"
 
 
+@contextmanager
+def _log_directory(path: Path, mode: int) -> Iterator[int | None]:
+    """Pin a real logs directory for relative opens. Never chmod a symlink target."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as err:
+        # A symlinked logs directory is supported for writes, but never migrated.
+        if err.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        yield None
+        return
+    try:
+        info = os.fstat(fd)
+        if info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) != mode:
+            os.fchmod(fd, mode)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def harden_logs_dir(log_dir: Path) -> None:
+    """Best-effort migration of existing logs, even on a read-only command."""
+    uid = os.getuid()
+
+    def needs_repair(info: os.stat_result) -> bool:
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == uid
+            and stat.S_IMODE(info.st_mode) != FILE_MODE
+        )
+
+    with suppress(OSError), _log_directory(log_dir, DIR_MODE) as directory:
+        if directory is None:
+            return
+        for name in os.listdir(directory):
+            if not name.endswith(".log"):
+                continue
+            with suppress(OSError):
+                # Skip FIFOs before opening. Check the opened file again in case it changed.
+                if not needs_repair(os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                    continue
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                try:
+                    if needs_repair(os.fstat(fd)):
+                        os.fchmod(fd, FILE_MODE)
+                finally:
+                    os.close(fd)
+
+
 def open_secure_file(
     path: Path,
     mode: str = "w",
@@ -46,34 +98,25 @@ def open_secure_file(
     dir_mode: int = DIR_MODE,
     file_mode: int = FILE_MODE,
 ) -> Any:
-    """Open a file ensuring its parent directory is 0700 and the file is 0600."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
-    try:
-        os.chmod(path.parent, dir_mode)
-    except OSError:
-        pass
+    """Use Python's mode handling and refuse symlinks at the log filename."""
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if "+" in mode:
-        flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
-    elif "a" in mode:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    elif "x" in mode:
-        # Create it or fail: the caller is claiming a name nobody else has.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-
-    fd = os.open(path, flags, file_mode)
-    try:
-        os.chmod(path, file_mode, follow_symlinks=False)
-    except (OSError, NotImplementedError):
-        try:
-            os.chmod(path, file_mode)
-        except OSError:
-            pass
+    def opener(name: str, flags: int) -> int:
+        if not flags & os.O_CREAT:
+            raise ValueError("a log must be opened for writing, appending or creation")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+        with _log_directory(path.parent, dir_mode) as directory:
+            leaf = path.name if directory is not None else name
+            fd = os.open(leaf, flags | os.O_NOFOLLOW, file_mode, dir_fd=directory)
+            try:
+                os.fchmod(fd, file_mode)
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
 
     if "b" in mode:
-        return open(fd, mode, buffering=buffering)
-    return open(fd, mode, buffering=buffering, encoding=encoding, errors=errors)
+        return open(path, mode, buffering=buffering, opener=opener)
+    return open(path, mode, buffering=buffering, encoding=encoding, errors=errors, opener=opener)
 
 
 @dataclass
@@ -119,9 +162,6 @@ def prune(log_dir: Path, keep: int = KEEP_LOGS) -> None:
         pass
 
 
-from ..redaction import Redactor
-
-
 # How many runs of one tool in the same second get a name of their own. The name has
 # one-second resolution and runs do start together -- a script that folds several
 # inputs, one terminal per chip -- and the second must not truncate the first. Well
@@ -155,6 +195,8 @@ def open_run_log(
     A missing log is never fatal — the command still runs, the user just doesn't
     get the "Full output" pointer.
     """
+    from ..redaction import Redactor
+
     if log_dir is None:
         return None
     try:
