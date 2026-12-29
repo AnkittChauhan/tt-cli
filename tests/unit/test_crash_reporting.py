@@ -9,10 +9,14 @@ entry point through a subprocess.
 
 from __future__ import annotations
 
+import secrets
 import subprocess
 import sys
 
-from tenstorrent.cli import _argv_verbose, _report_unexpected, _resume_command, app
+import pytest
+
+from tenstorrent.cli import _argv_verbose, _report_unexpected, _resume_command, app, main
+from tenstorrent.config.paths import get_paths
 
 
 def test_pretty_exceptions_are_disabled():
@@ -69,18 +73,17 @@ def test_verbose_brings_the_traceback_back(monkeypatch, capsys):
 
 
 def test_the_traceback_is_written_to_a_log_the_card_points_at(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "200")  # Keep the temporary log path on one line.
     monkeypatch.setattr(sys, "argv", ["tt", "device", "status"])
     try:
         raise ValueError("a wild exception")
     except ValueError as exc:
         _report_unexpected(exc)
-    assert "crash.log" in capsys.readouterr().err
-
-    from tenstorrent.config.paths import get_paths
-
-    logs = sorted(get_paths().logs_dir.glob("*-crash.log"))
-    assert logs, "no crash log was written"
-    text = logs[-1].read_text()
+    [log] = get_paths().logs_dir.glob("*-crash.log")
+    assert log.name in capsys.readouterr().err
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert log.parent.stat().st_mode & 0o777 == 0o700
+    text = log.read_text()
     assert "Traceback (most recent call last)" in text
     assert "a wild exception" in text
 
@@ -158,14 +161,10 @@ def test_unexpected_error_redacts_sensitive_argv(monkeypatch, capsys):
     assert secret not in err
     assert "<redacted>" in err
 
-    from tenstorrent.config.paths import get_paths
-
-    logs = sorted(get_paths().logs_dir.glob("*-crash.log"))
-    assert logs, "no crash log was written"
-    text = logs[-1].read_text()
+    [log] = get_paths().logs_dir.glob("*-crash.log")
+    text = log.read_text()
     assert secret not in text
     assert "$ tt serve --token '<redacted>'" in text
-
 
 
 def test_resume_command_redacts_secrets(monkeypatch):
@@ -173,3 +172,83 @@ def test_resume_command_redacts_secrets(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["tt", "serve", "--token", secret])
     assert _resume_command() == "tt serve --token <redacted>"
 
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_crash_redacts_card_command_traceback_and_log_together(monkeypatch, capsys, verbose):
+    # Opaque values are identifiable only by the flag, exception or environment.
+    monkeypatch.setenv("COLUMNS", "200")
+    token, key, jwt = (secrets.token_hex(16) for _ in range(3))
+    monkeypatch.setenv("JWT_SECRET", jwt)
+    argv = ["tt", "serve", "--token", token, "--tag", token, "--model", key]
+    if verbose:
+        argv.append("-v")
+    monkeypatch.setattr(sys, "argv", argv)
+    try:
+        raise RuntimeError(f"failed near {token} and {jwt}, api_key={key}")
+    except RuntimeError as exc:
+        _report_unexpected(exc)
+
+    screen = capsys.readouterr().err
+    [log] = get_paths().logs_dir.glob("*-crash.log")
+    saved = log.read_text()
+    for text in (screen, saved):
+        assert "failed near <redacted> and <redacted>, api_key=<redacted>" in text
+        assert all(value not in text for value in (token, key, jwt))
+    assert "tt serve --token <redacted> --tag <redacted> --model <redacted> -v" in screen
+    assert "-v -v" not in screen
+    assert "$ tt serve --token '<redacted>' --tag '<redacted>' --model '<redacted>'" in saved
+    assert ("Traceback (most recent call last)" in screen) == verbose
+    assert "Traceback (most recent call last)" in saved
+
+
+def test_log_failure_preserves_the_redacted_card(monkeypatch, capsys):
+    def unavailable(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("tenstorrent.tools.runlog.open_run_log", unavailable)
+    monkeypatch.setattr(sys, "argv", ["tt", "serve"])
+    token = "hf_" + secrets.token_hex(16)
+    _report_unexpected(RuntimeError(f"failed near {token}"))
+
+    screen = capsys.readouterr().err
+    assert "failed near <redacted>" in screen
+    assert token not in screen
+    assert "tt serve -v" in screen
+    assert "crash.log" not in screen
+
+
+def test_interrupt_card_scrubs_environment_and_repeated_values(monkeypatch, capsys):
+    def interrupt(**kwargs):
+        raise KeyboardInterrupt
+
+    jwt, token = secrets.token_hex(16), secrets.token_hex(16)
+    monkeypatch.setenv("JWT_SECRET", jwt)
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr("tenstorrent.cli.app", interrupt)
+    monkeypatch.setattr(sys, "argv", ["tt", "serve", "--token", token, "--tag", token, "--note", jwt])
+    with pytest.raises(SystemExit) as caught:
+        main()
+
+    assert caught.value.code == 130
+    screen = capsys.readouterr().err
+    assert "tt serve --token <redacted> --tag <redacted> --note <redacted>" in screen
+    assert jwt not in screen and token not in screen
+
+
+@pytest.mark.parametrize("method", ["from_env", "final"])
+def test_failed_redaction_omits_raw_crash_and_resume_data(monkeypatch, capsys, method):
+    def broken(*args):
+        raise RuntimeError("redaction failed")
+
+    monkeypatch.setattr(f"tenstorrent.redaction.Redactor.{method}", broken)
+    token = secrets.token_hex(16)
+    monkeypatch.setattr(sys, "argv", ["tt", "serve", "--token", token, "-v"])
+    _report_unexpected(RuntimeError(f"failed near {token}"))
+
+    screen = capsys.readouterr().err
+    assert token not in screen
+    assert "tt serve" not in screen
+    assert "tt report issue" in screen
+    assert "<unavailable: redaction failed>" in screen
+    assert not list(get_paths().logs_dir.glob("*-crash.log"))
+    assert _resume_command() == "<unavailable: redaction failed>"

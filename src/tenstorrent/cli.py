@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
 import sys
 from typing import Annotated, Callable, TypeVar
 
@@ -314,58 +315,65 @@ def _argv_verbose() -> bool:
     return any(arg in ("-v", "--verbose") for arg in sys.argv[1:])
 
 
+_REDACTION_FAILED = "<unavailable: redaction failed>"
+
+
 def _resume_command() -> str:
     """Reconstruct the command so an interrupt card can offer to resume it."""
     try:
         from .redaction import Redactor
 
+        redactor = Redactor.from_env(os.environ)
         args = [arg for arg in sys.argv[1:] if arg not in ("-v", "--verbose")]
-        clean = Redactor().argv(args)
-        return "tt " + " ".join(clean) if clean else "tt"
+        clean = [redactor.final(arg) for arg in redactor.argv(args)]
+        return " ".join(["tt", *clean])
     except Exception:
-        args = [arg for arg in sys.argv[1:] if arg not in ("-v", "--verbose")]
-        return "tt " + " ".join(args) if args else "tt"
+        return _REDACTION_FAILED
 
 
 def _report_unexpected(exc: BaseException) -> None:
-    """Render an unexpected exception as a card, and keep the traceback on disk.
-
-    The traceback is evidence, not UI: it goes to a log the card points at, and
-    only reaches the terminal under -v.
-    """
+    """Show a crash card and save the traceback, printing it only under -v."""
     import traceback
 
     output = OutputManager()
-    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    verbose = _argv_verbose()
     log_path = None
-    try:
-        from .config.paths import get_paths
-        from .redaction import Redactor
-        from .tools.runlog import open_run_log
-
-        redactor = Redactor()
-        run_log = open_run_log(get_paths().logs_dir, "crash", sys.argv, redactor=redactor)
-        if run_log is not None:
-            run_log.write(detail)
-            run_log.close()
-            log_path = run_log.path
-    except Exception:
-        pass
-
+    actions = []
     try:
         from .redaction import Redactor
 
-        clean_args = Redactor().argv(list(sys.argv[1:]))
-        actions = [f"tt {' '.join(clean_args)} -v" if clean_args else "tt -v"]
+        # Learn from every source before removing bare echoes from any of them.
+        redactor = Redactor.from_env(os.environ)
+        argv = redactor.argv(sys.argv)
+        message = redactor.text(str(exc))
+        detail = redactor.text("".join(traceback.format_exception(exc)))
+        argv = [redactor.final(arg) for arg in argv]
+        message = redactor.final(message)
+        detail = redactor.final(detail)
     except Exception:
-        actions = [f"tt {' '.join(sys.argv[1:])} -v" if len(sys.argv) > 1 else "tt -v"]
+        # Never fall back to raw arguments or a partially scrubbed traceback.
+        message = detail = _REDACTION_FAILED
+    else:
+        command = " ".join(["tt", *argv[1:]])
+        actions.append(command if verbose else f"{command} -v")
+        # A missing log must not hide a useful, already sanitized error.
+        with contextlib.suppress(Exception):
+            from .config.paths import get_paths
+            from .tools.runlog import open_run_log
+
+            run_log = open_run_log(get_paths().logs_dir, "crash", argv, redactor=redactor)
+            if run_log is not None:
+                with run_log:
+                    run_log.write(detail)
+                log_path = run_log.path
+
     actions.append("tt report issue")
     output.ui.card(
         failure_card(
             "tt hit an unexpected error",
             {
                 "cause": type(exc).__name__,
-                "detail": str(exc) or "No message was attached to the exception.",
+                "detail": message or "No message was attached to the exception.",
                 "evidence": detail.strip().splitlines()[-1] if detail.strip() else "",
                 "actions": actions,
             },
@@ -373,7 +381,7 @@ def _report_unexpected(exc: BaseException) -> None:
             consequence="Nothing further was attempted; the command stopped here.",
         )
     )
-    if _argv_verbose():
+    if verbose:
         output.status_console.print(detail, style="muted")
 
 
