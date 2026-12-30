@@ -512,6 +512,42 @@ def test_a_value_learned_once_is_gone_everywhere():
     assert hexed not in redactor.final(first) and hexed not in redactor.final(second)
 
 
+@pytest.mark.parametrize("value", ["maplecedaroak", "abc123", "maple"])
+def test_explicit_env_credentials_are_scrubbed_even_when_too_short_to_infer(value):
+    redactor = Redactor.from_env({"JWT_SECRET": value})
+    assert redactor.log_line(f"received {value}") == "received <redacted>"
+    assert redactor.final(f"failed: {value}") == "failed: <redacted>"
+    assert redactor.final(f"{value}wood") == f"{value}wood"
+    assert Redactor.from_env({"MODEL_NAME": value}).final(value) == value
+
+
+def test_env_credentials_preserve_literals_placeholders_and_key_paths(tmp_path):
+    key_file = tmp_path / "key.json"
+    key_file.touch()
+    for value in ("", "true", "8000", ",", "<set>", str(key_file)):
+        text = json.dumps({"status": value, "detail": REDACTED}, separators=(",", ":"))
+        assert Redactor.from_env({"JWT_SECRET": value}).final(text) == text
+
+
+def test_env_credentials_preserve_json_structure():
+    redactor = Redactor.from_env({"JWT_SECRET": "1.0", "API_KEY": "step"})
+    line = redactor.log_line('{"step":"step","time":1.0,"details":["received 1.0"]}')
+    assert json.loads(line) == {"step": REDACTED, "time": 1.0, "details": ["received <redacted>"]}
+
+
+def test_log_line_redacts_escaped_credential_key_in_colored_json():
+    payload = r'{"api_\u006bey":"maplecedaroak","status":"ready"}'
+    clean = Redactor().log_line(f"\x1b[32m{payload}\x1b[0m")
+    assert json.loads(clean) == {"api_key": REDACTED, "status": "ready"}
+
+
+@pytest.mark.parametrize("value", ['pässphrase"demo123', 'pä"ss'])
+def test_log_line_redacts_json_escaped_unicode_credentials(value):
+    redactor = Redactor.from_env({"JWT_SECRET": value})
+    line = json.dumps({"detail": f"reçu {value}"})
+    assert json.loads(redactor.log_line(line)) == {"detail": "reçu <redacted>"}
+
+
 def test_log_line_keeps_bracketed_prose_and_hides_unprocessable_json(monkeypatch):
     redactor = Redactor.from_env({"JWT_SECRET": FAKE_HEX})
     assert redactor.log_line(f"[worker] received {FAKE_HEX}") == "[worker] received <redacted>"

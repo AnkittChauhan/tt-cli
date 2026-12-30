@@ -696,20 +696,21 @@ def _learnable(value: str) -> bool:
 
 def _forms(value: str) -> list[str]:
     """A value as it may be written: raw, percent-encoded, or escaped inside JSON."""
-    forms = {
-        value,
+    encoded_forms = {
         quote(value, safe=""),
         quote(value),  # a URL path keeps its `/`
         quote_plus(value),
         quote_plus(value, safe="/"),
-        json.dumps(value)[1:-1],
         value.encode().hex(),
     }
     raw = value.encode()
     for encoded in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
-        forms.add(encoded.decode())
-        forms.add(encoded.decode().rstrip("="))
-    return sorted((form for form in forms if len(form) >= 8), key=len, reverse=True)
+        encoded_forms.add(encoded.decode())
+        encoded_forms.add(encoded.decode().rstrip("="))
+    forms = {form for form in encoded_forms if len(form) >= 8}
+    # Keep short credentials in both JSON spellings, including log_line's UTF-8 output.
+    forms.update((value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]))
+    return sorted(forms, key=len, reverse=True)
 
 
 def _has_content(value: Any) -> bool:
@@ -727,13 +728,28 @@ class Redactor:
 
     def __init__(self, known: Iterable[str] = ()) -> None:
         self.known: set[str] = set()
+        self._short: re.Pattern[str] | None = None
         for value in known:
             self.learn(value)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Redactor:
         """Recognize credentials even when a child echoes just the value."""
-        return cls(value for name, value in env.items() if is_secret_name(name))
+        values = {value for name, value in env.items() if is_secret_name(name)}
+        redactor = cls(values)
+        # Match less distinctive credentials only as standalone values, never
+        # inside longer words or option names such as --token.
+        forms = set()
+        for value in values - redactor.known:
+            if not any(c.isalnum() for c in value) or value.isdigit() or value.lower() in _LITERALS:
+                continue
+            if _names_a_file(value) or any(mark in value or value == mark[1:-1] for mark in PLACEHOLDERS):
+                continue
+            forms.update(_forms(value))
+        if forms:
+            choices = "|".join(map(re.escape, sorted(forms, key=len, reverse=True)))
+            redactor._short = re.compile(rf"(?<![\w-])(?:{choices})(?!\w)")
+        return redactor
 
     def learn(self, value: object) -> None:
         for line in str(value).splitlines():
@@ -772,10 +788,15 @@ class Redactor:
 
     def log_line(self, line: str) -> str:
         """Scrub a streamed line, decoding JSON before matching escaped names and values."""
+        if "\x1b" in line:
+            line = _ANSI.sub("", line)
         if line.lstrip().startswith(("{", "[")) and line.rstrip().endswith(("}", "]")):
             try:
                 clean = self.obj(json.loads(line))
-                return self.final(json.dumps(clean, ensure_ascii=False, separators=(",", ":")))
+                # Short values were scrubbed before serialization, while keys and
+                # numbers were still distinct from strings.
+                line = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+                return self._replace_known(line)
             except json.JSONDecodeError:
                 pass  # Bracketed log messages can also be plain text.
             except (ValueError, RecursionError):
@@ -808,7 +829,7 @@ class Redactor:
                 out_list[i] = item
             return out_list
         if isinstance(value, str):
-            return self.text(value)
+            return self._replace_short(self.text(value))
         return value
 
     def argv(self, argv: list[str]) -> list[str]:
@@ -844,12 +865,18 @@ class Redactor:
                 out.append(item[: env.end()] + REDACTED)
                 continue
             out.append(self.text(item))
-        return out
+        return [self._replace_short(item) for item in out] if self._short else out
+
+    def _replace_short(self, text: str) -> str:
+        return self._short.sub(REDACTED, text) if self._short else text
 
     def final(self, text: str) -> str:
         """Replace every known value, in the encodings it is likely to be written in.
         Run it after every text has been through `text`/`obj`, so a value redacted in
         one place is gone from all of them."""
+        return self._replace_short(self._replace_known(text))
+
+    def _replace_known(self, text: str) -> str:
         for value in sorted(self.known, key=len, reverse=True):
             for form in _forms(value):
                 if form in text:

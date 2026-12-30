@@ -217,6 +217,12 @@ def test_log_failure_preserves_the_redacted_card(monkeypatch, capsys):
     assert "crash.log" not in screen
 
 
+def test_resume_command_preserves_flag_matching_env_credential(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET", "token")
+    monkeypatch.setattr(sys, "argv", ["tt", "login", "--token", "token"])
+    assert _resume_command() == "tt login --token <redacted>"
+
+
 def test_interrupt_card_scrubs_environment_and_repeated_values(monkeypatch, capsys):
     def interrupt(**kwargs):
         raise KeyboardInterrupt
