@@ -535,6 +535,23 @@ def test_env_credentials_preserve_json_structure():
     assert json.loads(line) == {"step": REDACTED, "time": 1.0, "details": ["received <redacted>"]}
 
 
+def test_log_line_preserves_unredacted_json_spacing():
+    line = '{ "event": "ready",  "detail": "all good" }'
+    assert Redactor().log_line(line) == line
+
+
+def test_log_line_does_not_restore_a_secret_dropped_by_a_duplicate_key():
+    redactor = Redactor.from_env({"JWT_SECRET": "maplecedaroak"})
+    clean = redactor.log_line('{"detail": "maplecedaroak", "detail": "safe"}')
+    assert "maplecedaroak" not in clean  # Parsing alone would hide the first occurrence.
+    assert json.loads(clean) == {"detail": "safe"}
+
+
+def test_log_line_treats_whitespace_inside_a_credential_as_significant():
+    clean = Redactor().log_line('{"api_key": "<red acted>"}')
+    assert json.loads(clean) == {"api_key": REDACTED}
+
+
 def test_log_line_redacts_escaped_credential_key_in_colored_json():
     payload = r'{"api_\u006bey":"maplecedaroak","status":"ready"}'
     clean = Redactor().log_line(f"\x1b[32m{payload}\x1b[0m")

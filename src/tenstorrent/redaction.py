@@ -795,8 +795,12 @@ class Redactor:
                 clean = self.obj(json.loads(line))
                 # Short values were scrubbed before serialization, while keys and
                 # numbers were still distinct from strings.
-                line = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
-                return self._replace_known(line)
+                compact = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+                out = self._replace_known(compact)
+                if REDACTED in out:
+                    return out
+                # Compare with the original text because parsing can drop duplicate keys.
+                return line if "".join(line.split()) == "".join(out.split()) else out
             except json.JSONDecodeError:
                 pass  # Bracketed log messages can also be plain text.
             except (ValueError, RecursionError):
